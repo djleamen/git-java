@@ -121,7 +121,9 @@ public class NetworkUtils {
       }
       switch (packet[0]) {
         case 1 -> pack.write(packet, 1, packet.length - 1);
-        case 2 -> { } // progress messages
+        case 2 -> {
+          // Progress messages, which are not shown.
+        }
         case 3 -> throw new IOException("Remote error: " + text(packet).substring(1).trim());
         default -> throw new IOException("Unknown side-band channel: " + packet[0]);
       }

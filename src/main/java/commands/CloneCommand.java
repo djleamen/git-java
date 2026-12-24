@@ -34,7 +34,7 @@ public class CloneCommand implements GitCommand {
     if (args.length != 3) {
       throw new GitCommandException("usage: clone <url> <directory>");
     }
-    String repoUrl = args[1].replaceAll("/+$", "");
+    String repoUrl = args[1].endsWith("/") ? args[1].substring(0, args[1].length() - 1) : args[1];
     Path target = Path.of(args[2]);
     if (Files.exists(target)) {
       throw new GitCommandException("destination path already exists: " + target);
