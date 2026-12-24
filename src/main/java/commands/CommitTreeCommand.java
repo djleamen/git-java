@@ -1,85 +1,87 @@
 package commands;
 
+import java.io.File;
+import java.io.IOException;
+import java.nio.charset.StandardCharsets;
+import java.time.OffsetDateTime;
+import java.time.format.DateTimeFormatter;
+import java.util.ArrayList;
+import java.util.List;
 import utils.GitObjectUtils;
 
-import java.io.File;
-import java.io.FileOutputStream;
-import java.io.IOException;
-import java.security.MessageDigest;
-import java.security.NoSuchAlgorithmException;
-import java.util.zip.DeflaterOutputStream;
-
 /**
- * Implements the {@code commit-tree} command.
+ * Implements the {@code commit-tree} command, which creates a commit object from a tree.
  *
- * <p>Creates a new git commit object from a tree SHA, a parent commit SHA, and a commit
- * message, then stores it DEFLATE-compressed in the {@code .git/objects} store and prints
- * its hash to standard output.
+ * <p>The author and committer come from {@code GIT_AUTHOR_NAME}, {@code GIT_AUTHOR_EMAIL},
+ * {@code GIT_COMMITTER_NAME} and {@code GIT_COMMITTER_EMAIL}. Git configuration files are
+ * not read, so without those variables the operating system's user name is used.
  */
 public class CommitTreeCommand implements GitCommand {
+  private static final String USAGE =
+      "usage: commit-tree <tree_sha> [-p <parent_sha>]... -m <message>";
 
   /**
-   * Creates a commit object and prints its SHA-1 hash to standard output.
+   * Creates a commit and prints its hash.
    *
-   * <p>Expects arguments in the form:
-   * {@code commit-tree <tree_sha> -p <commit_sha> -m <message>}.
-   *
-   * @param args command-line arguments passed from the git dispatcher
-   * @throws GitCommandException if required arguments are missing or malformed, or if
-   *                             writing the commit object to disk fails
+   * @param args command-line arguments, as described by {@link #USAGE}
+   * @throws GitCommandException if the arguments are invalid or the commit cannot be written
    */
   @Override
   public void execute(String[] args) throws GitCommandException {
-    if (args.length < 6 || !args[2].equals("-p") || !args[4].equals("-m")) {
-      System.out.println("Usage: commit-tree <tree_sha> -p <commit_sha> -m <message>");
-      return;
+    if (args.length < 4 || args.length % 2 != 0) {
+      throw new GitCommandException(USAGE);
     }
-    
-    String treeSha = args[1];
-    String parentSha = args[3];
-    String message = args[5];
-    
-    try {
-      StringBuilder content = new StringBuilder();
-      content.append("tree ").append(treeSha).append("\n");
-      content.append("parent ").append(parentSha).append("\n");
-
-      String authorLine = "author John Doe <john@example.com> 1234567890 +0000\n";
-      String committerLine = "committer John Doe <john@example.com> 1234567890 +0000\n";
-      content.append(authorLine);
-      content.append(committerLine);
-      
-      content.append("\n");
-      content.append(message).append("\n");
-      
-      byte[] contentBytes = content.toString().getBytes();
-      
-      String header = "commit " + contentBytes.length + "\0";
-      byte[] headerBytes = header.getBytes();
-      
-      byte[] commitData = new byte[headerBytes.length + contentBytes.length];
-      System.arraycopy(headerBytes, 0, commitData, 0, headerBytes.length);
-      System.arraycopy(contentBytes, 0, commitData, headerBytes.length, contentBytes.length);
-      
-      MessageDigest digest = MessageDigest.getInstance("SHA-1");
-      byte[] hashBytes = digest.digest(commitData);
-      String hash = GitObjectUtils.bytesToHex(hashBytes);
-      
-      String dirName = hash.substring(0, 2);
-      String fileName = hash.substring(2);
-      File objectDir = new File(".git/objects/" + dirName);
-      objectDir.mkdirs();
-      
-      File objectFile = new File(objectDir, fileName);
-      try (FileOutputStream fos = new FileOutputStream(objectFile);
-           DeflaterOutputStream dos = new DeflaterOutputStream(fos)) {
-        dos.write(commitData);
+    List<String> parents = new ArrayList<>();
+    List<String> paragraphs = new ArrayList<>();
+    for (int i = 2; i < args.length; i += 2) {
+      switch (args[i]) {
+        case "-p" -> parents.add(args[i + 1]);
+        case "-m" -> paragraphs.add(args[i + 1]);
+        default -> throw new GitCommandException(USAGE);
       }
-      
-      System.out.println(hash);
-      
-    } catch (IOException | NoSuchAlgorithmException e) {
-      throw new GitCommandException("Failed to write commit object: " + e.getMessage(), e);
     }
+    if (paragraphs.isEmpty()) {
+      throw new GitCommandException(USAGE);
+    }
+
+    File gitDir = new File(".git");
+    try {
+      requireType(gitDir, args[1], "tree");
+      StringBuilder content = new StringBuilder("tree " + args[1] + "\n");
+      for (String parent : parents) {
+        requireType(gitDir, parent, "commit");
+        content.append("parent ").append(parent).append('\n');
+      }
+      OffsetDateTime now = OffsetDateTime.now();
+      content.append("author ").append(identity("AUTHOR", now)).append('\n');
+      content.append("committer ").append(identity("COMMITTER", now)).append("\n\n");
+      content.append(String.join("\n\n", paragraphs)).append('\n');
+
+      byte[] bytes = content.toString().getBytes(StandardCharsets.UTF_8);
+      System.out.println(GitObjectUtils.writeObject(gitDir, "commit", bytes));
+    } catch (IOException e) {
+      throw new GitCommandException("Failed to write commit: " + e.getMessage(), e);
+    }
+  }
+
+  private static void requireType(File gitDir, String hash, String type)
+      throws IOException, GitCommandException {
+    if (!GitObjectUtils.readObject(gitDir, hash).type().equals(type)) {
+      throw new GitCommandException("not a valid " + type + ": " + hash);
+    }
+  }
+
+  private static String identity(String role, OffsetDateTime when) {
+    String user = System.getProperty("user.name");
+    String name = System.getenv().getOrDefault("GIT_" + role + "_NAME", user);
+    String email = System.getenv().getOrDefault("GIT_" + role + "_EMAIL", user + "@localhost");
+    return "%s <%s> %d %s".formatted(
+        clean(name), clean(email), when.toEpochSecond(),
+        when.format(DateTimeFormatter.ofPattern("xx")));
+  }
+
+  /** Removes the characters that delimit an identity line, as Git does. */
+  private static String clean(String value) {
+    return value.replaceAll("[<>\n]", "");
   }
 }

@@ -1,67 +1,45 @@
 package models;
 
+import java.nio.charset.StandardCharsets;
+import java.util.Arrays;
+
 /**
- * An entry within a git tree object, representing a single file or subdirectory.
+ * A single entry of a Git tree object.
  *
- * <p>Each entry records the git file mode, the entry name, and the 40-character hex SHA-1
- * hash of the referenced blob (file) or tree (directory). Implements {@link Comparable}
- * so that entries can be sorted alphabetically by name before a tree object is written.
+ * @param mode the file mode as stored in the tree, e.g. {@code 100644} or {@code 40000}
+ * @param name the file or directory name
+ * @param hash the 40-character hash of the blob, tree or commit it refers to
  */
-public class TreeEntry implements Comparable<TreeEntry> {
-  private String mode;
-  private String name;
-  private String hash;
+public record TreeEntry(String mode, String name, String hash) implements Comparable<TreeEntry> {
+  public static final String DIRECTORY = "40000";
+  public static final String FILE = "100644";
+  public static final String EXECUTABLE = "100755";
+  public static final String SYMLINK = "120000";
+  public static final String SUBMODULE = "160000";
 
-  /**
-   * Creates a new tree entry.
-   *
-   * @param mode the git file mode (e.g. {@code "100644"} for a regular file,
-   *             {@code "100755"} for an executable, {@code "40000"} for a directory)
-   * @param name the entry name (the last path component, without any directory separator)
-   * @param hash the 40-character hex SHA-1 hash of the referenced object
-   */
-  public TreeEntry(String mode, String name, String hash) {
-    this.mode = mode;
-    this.name = name;
-    this.hash = hash;
+  /** Returns the type of object this entry refers to. */
+  public String objectType() {
+    return switch (mode) {
+      case DIRECTORY -> "tree";
+      case SUBMODULE -> "commit";
+      default -> "blob";
+    };
   }
 
-  /**
-   * Returns the git file mode of this entry.
-   *
-   * @return the mode string (e.g. {@code "100644"}, {@code "100755"}, or {@code "40000"})
-   */
-  public String getMode() {
-    return mode;
+  /** Formats the entry as {@code git ls-tree} does. */
+  public String describe() {
+    String paddedMode = "0".repeat(6 - mode.length()) + mode;
+    return paddedMode + " " + objectType() + " " + hash + "\t" + name;
   }
 
-  /**
-   * Returns the name of this entry.
-   *
-   * @return the entry name (last path component)
-   */
-  public String getName() {
-    return name;
-  }
-
-  /**
-   * Returns the 40-character hex SHA-1 hash of the object referenced by this entry.
-   *
-   * @return the object hash
-   */
-  public String getHash() {
-    return hash;
-  }
-
-  /**
-   * Compares this entry to another by name, enabling alphabetical sorting of tree entries.
-   *
-   * @param other the entry to compare against
-   * @return a negative integer, zero, or a positive integer as this entry's name is
-   *         lexicographically less than, equal to, or greater than the other entry's name
-   */
+  /** Orders entries as Git does: by name bytes, with directories compared as {@code name/}. */
   @Override
   public int compareTo(TreeEntry other) {
-    return this.name.compareTo(other.name);
+    return Arrays.compareUnsigned(sortKey(), other.sortKey());
+  }
+
+  private byte[] sortKey() {
+    String key = mode.equals(DIRECTORY) ? name + "/" : name;
+    return key.getBytes(StandardCharsets.UTF_8);
   }
 }

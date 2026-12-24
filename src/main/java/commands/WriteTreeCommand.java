@@ -1,37 +1,28 @@
 package commands;
 
-import utils.GitObjectUtils;
-
 import java.io.File;
 import java.io.IOException;
-import java.security.NoSuchAlgorithmException;
+import utils.GitObjectUtils;
 
 /**
  * Implements the {@code write-tree} command.
  *
- * <p>Recursively creates git tree objects for the current working directory and stores
- * them in the {@code .git/objects} store, then prints the root tree SHA-1 hash to
- * standard output.
+ * <p>There is no index, so this stores the whole working directory rather than the
+ * staged files that real Git would.
  */
 public class WriteTreeCommand implements GitCommand {
 
   /**
-   * Writes the current working directory as a git tree object and prints its hash.
+   * Stores the current directory as a tree and prints its hash.
    *
-   * <p>Delegates to {@link utils.GitObjectUtils#writeTree(File)} starting from the
-   * current directory. The {@code args} parameter is accepted for interface compatibility
-   * but is not used.
-   *
-   * @param args command-line arguments passed from the git dispatcher (unused)
-   * @throws GitCommandException if any file cannot be read, any object cannot be written,
-   *                             or the SHA-1 algorithm is unavailable
+   * @param args command-line arguments; none are used
+   * @throws GitCommandException if a file cannot be read or an object cannot be written
    */
   @Override
   public void execute(String[] args) throws GitCommandException {
     try {
-      String hash = GitObjectUtils.writeTree(new File("."));
-      System.out.println(hash);
-    } catch (IOException | NoSuchAlgorithmException e) {
+      System.out.println(GitObjectUtils.writeTree(new File(".git"), new File(".")));
+    } catch (IOException e) {
       throw new GitCommandException("Failed to write tree: " + e.getMessage(), e);
     }
   }

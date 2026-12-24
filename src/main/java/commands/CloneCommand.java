@@ -1,118 +1,125 @@
 package commands;
 
+import java.io.File;
+import java.io.IOException;
+import java.nio.charset.StandardCharsets;
+import java.nio.file.Files;
+import java.nio.file.Path;
+import java.util.Map;
+import java.util.TreeMap;
+import java.util.stream.Stream;
+import models.RemoteRefs;
 import utils.GitObjectUtils;
 import utils.NetworkUtils;
 import utils.PackfileParser;
 
-import java.io.File;
-import java.nio.file.Files;
-import java.util.Map;
-
 /**
  * Implements the {@code clone} command.
  *
- * <p>Clones a remote git repository into a local directory using the Git Smart HTTP
- * protocol. Fetches refs, downloads a packfile, unpacks objects, and checks out the
- * HEAD commit.
+ * <p>Clones a remote repository over Git's smart HTTP protocol: discovers its refs,
+ * downloads and unpacks a packfile, writes the refs, and checks out the default branch.
  */
 public class CloneCommand implements GitCommand {
+  private static final String HEADS = "refs/heads/";
+  private static final String TAGS = "refs/tags/";
 
   /**
-   * Clones a remote repository to a local directory.
+   * Clones the repository at {@code args[1]} into the new directory {@code args[2]}.
    *
-   * <p>Expects {@code args[1]} to be the remote URL and {@code args[2]} to be the target
-   * directory path. The target directory must not already exist.
-   *
-   * @param args command-line arguments passed from the git dispatcher
-   * @throws GitCommandException if cloning fails due to an invalid URL, a network error,
-   *                             a missing target branch, or an I/O error
+   * @param args command-line arguments: {@code clone <url> <directory>}
+   * @throws GitCommandException if any step fails, in which case the directory is removed
    */
   @Override
   public void execute(String[] args) throws GitCommandException {
-    if (args.length < 3) {
-      System.out.println("Usage: clone <url> <directory>");
-      return;
+    if (args.length != 3) {
+      throw new GitCommandException("usage: clone <url> <directory>");
     }
-    
-    String repoUrl = args[1];
-    String targetDir = args[2];
-    
+    String repoUrl = args[1].replaceAll("/+$", "");
+    Path target = Path.of(args[2]);
+    if (Files.exists(target)) {
+      throw new GitCommandException("destination path already exists: " + target);
+    }
     try {
-      cloneRepository(repoUrl, targetDir);
-    } catch (GitCommandException e) {
-      throw e;
-    } catch (Exception e) {
-      throw new GitCommandException("Clone failed: " + e.getMessage(), e);
+      cloneRepository(repoUrl, target);
+    } catch (IOException | IllegalArgumentException e) {
+      GitCommandException failure =
+          new GitCommandException("clone failed: " + e.getMessage(), e);
+      try {
+        GitObjectUtils.deleteRecursively(target);
+      } catch (IOException cleanupFailure) {
+        failure.addSuppressed(cleanupFailure);
+      }
+      throw failure;
     }
   }
-  
-  /**
-   * Performs the full clone workflow: creates the directory, initialises the git
-   * repository, discovers remote refs, fetches the packfile, resolves objects, writes
-   * refs, and checks out the HEAD commit.
-   *
-   * <p>Prefers {@code refs/heads/main}, then {@code refs/heads/master}, then the first
-   * available branch found in the ref advertisement.
-   *
-   * @param repoUrl   the remote repository URL (HTTP/HTTPS)
-   * @param targetDir path to the local directory to create and populate
-   * @throws Exception if any step of the clone operation fails
-   */
-  private void cloneRepository(String repoUrl, String targetDir) throws Exception {
-    File dir = new File(targetDir);
-    if (!dir.mkdir()) {
-      throw new GitCommandException("Failed to create directory: " + targetDir);
-    }
 
-    File gitDir = new File(dir, ".git");
-    new File(gitDir, "objects").mkdirs();
-    new File(gitDir, "refs/heads").mkdirs();
+  private void cloneRepository(String repoUrl, Path target) throws IOException {
+    RemoteRefs remote = NetworkUtils.discoverRefs(repoUrl);
+    String defaultBranch = chooseDefaultBranch(remote);
 
-    String discoverUrl = repoUrl + "/info/refs?service=git-upload-pack";
-    Map<String, String> refs = NetworkUtils.discoverRefs(discoverUrl);
-
-    String headRef = null;
-    String targetBranch = null;
-
-    if (refs.containsKey("refs/heads/main")) {
-      headRef = refs.get("refs/heads/main");
-      targetBranch = "refs/heads/main";
-    } else if (refs.containsKey("refs/heads/master")) {
-      headRef = refs.get("refs/heads/master");
-      targetBranch = "refs/heads/master";
-    } else {
-      for (Map.Entry<String, String> entry : refs.entrySet()) {
-        if (entry.getKey().startsWith("refs/heads/")) {
-          headRef = entry.getValue();
-          targetBranch = entry.getKey();
-          break;
-        }
+    // Where each remote ref is stored locally, as in a real clone.
+    Map<String, String> localRefs = new TreeMap<>();
+    remote.refs().forEach((ref, hash) -> {
+      if (ref.startsWith(HEADS)) {
+        localRefs.put("refs/remotes/origin/" + ref.substring(HEADS.length()), hash);
+      } else if (ref.startsWith(TAGS)) {
+        localRefs.put(ref, hash);
       }
-    }
+    });
+    String headCommit = remote.refs().get(defaultBranch);
+    localRefs.put(defaultBranch, headCommit);
 
-    if (headRef == null) {
-      throw new GitCommandException("No branch refs found in repository");
-    }
+    byte[] pack =
+        NetworkUtils.fetchPackfile(repoUrl, localRefs.values(), remote.capabilities());
 
-    String uploadPackUrl = repoUrl + "/git-upload-pack";
-    byte[] packfile = NetworkUtils.fetchPackfile(uploadPackUrl, headRef);
+    Path gitPath = target.resolve(".git");
+    Files.createDirectories(gitPath.resolve("objects"));
+    File gitDir = gitPath.toFile();
+    PackfileParser.unpackPackfile(pack, gitDir);
 
-    PackfileParser.unpackPackfile(packfile, gitDir);
-
-    File headFile = new File(gitDir, "HEAD");
-    Files.write(headFile.toPath(), ("ref: " + targetBranch + "\n").getBytes());
-
-    for (Map.Entry<String, String> entry : refs.entrySet()) {
-      String ref = entry.getKey();
-      String sha = entry.getValue();
-
-      if (ref.startsWith("refs/heads/") || ref.startsWith("refs/tags/")) {
-        File refFile = new File(gitDir, ref);
-        refFile.getParentFile().mkdirs();
-        Files.write(refFile.toPath(), (sha + "\n").getBytes());
+    for (Map.Entry<String, String> entry : localRefs.entrySet()) {
+      Path refFile = gitPath.resolve(entry.getKey()).normalize();
+      if (!refFile.startsWith(gitPath.resolve("refs").normalize())) {
+        throw new IOException("Unsafe ref name: " + entry.getKey());
       }
+      Files.createDirectories(refFile.getParent());
+      writeText(refFile, entry.getValue() + "\n");
     }
+    writeText(gitPath.resolve("HEAD"), "ref: " + defaultBranch + "\n");
+    writeConfig(gitPath.resolve("config"), repoUrl, defaultBranch.substring(HEADS.length()));
 
-    GitObjectUtils.checkoutCommit(dir, gitDir, headRef);
+    GitObjectUtils.checkoutCommit(target.toFile(), gitDir, headCommit);
+  }
+
+  /** Returns the branch the remote's HEAD points to, or a likely one if it does not say. */
+  private static String chooseDefaultBranch(RemoteRefs remote) throws IOException {
+    return Stream.concat(
+            Stream.of(String.valueOf(remote.headRef()), HEADS + "main", HEADS + "master"),
+            remote.refs().keySet().stream())
+        .filter(ref -> ref.startsWith(HEADS) && remote.refs().containsKey(ref))
+        .findFirst()
+        .orElseThrow(() -> new IOException("remote repository has no branches"));
+  }
+
+  private static void writeConfig(Path file, String repoUrl, String branch) throws IOException {
+    writeText(file, """
+        [core]
+        \trepositoryformatversion = 0
+        \tbare = false
+        [remote "origin"]
+        \turl = "%s"
+        \tfetch = +refs/heads/*:refs/remotes/origin/*
+        [branch "%s"]
+        \tremote = origin
+        \tmerge = refs/heads/%s
+        """.formatted(escape(repoUrl), escape(branch), branch));
+  }
+
+  private static String escape(String value) {
+    return value.replace("\\", "\\\\").replace("\"", "\\\"");
+  }
+
+  private static void writeText(Path file, String text) throws IOException {
+    Files.write(file, text.getBytes(StandardCharsets.UTF_8));
   }
 }
