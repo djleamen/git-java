@@ -1,6 +1,4 @@
 import commands.*;
-import java.util.logging.Level;
-import java.util.logging.Logger;
 
 /**
  * Entry point for this Git implementation.
@@ -11,23 +9,27 @@ import java.util.logging.Logger;
  * {@code commit-tree}, {@code clone}.
  */
 public class Main {
-  private static final Logger LOGGER = Logger.getLogger(Main.class.getName());
-
   /**
    * Dispatches the git sub-command specified as the first command-line argument.
    *
    * @param args command-line arguments where {@code args[0]} is the git sub-command and
-   *             any subsequent elements are command-specific options and operands
+   *             any subsequent elements are command-specific options and operands.
+   *             The process exits with status 1 if the command fails.
    */
   public static void main(String[] args) {
-    if (args.length == 0) {
-      LOGGER.warning("Usage: java Main <command> [args...]");
-      return;
+    try {
+      if (args.length == 0) {
+        throw new GitCommandException("usage: <command> [args...]");
+      }
+      createCommand(args[0]).execute(args);
+    } catch (GitCommandException e) {
+      System.err.println("fatal: " + e.getMessage());
+      System.exit(1);
     }
-    
-    final String command = args[0];
-    
-    GitCommand gitCommand = switch (command) {
+  }
+
+  private static GitCommand createCommand(String name) throws GitCommandException {
+    return switch (name) {
       case "init" -> new InitCommand();
       case "cat-file" -> new CatFileCommand();
       case "hash-object" -> new HashObjectCommand();
@@ -35,18 +37,7 @@ public class Main {
       case "write-tree" -> new WriteTreeCommand();
       case "commit-tree" -> new CommitTreeCommand();
       case "clone" -> new CloneCommand();
-      default -> null;
+      default -> throw new GitCommandException("unknown command: " + name);
     };
-    
-    if (gitCommand == null) {
-      LOGGER.warning("Unknown command: " + command);
-      return;
-    }
-    
-    try {
-      gitCommand.execute(args);
-    } catch (GitCommandException e) {
-      LOGGER.log(Level.SEVERE, e.getMessage(), e);
-    }
   }
 }

@@ -1,224 +1,182 @@
 package utils;
 
 import java.io.ByteArrayOutputStream;
+import java.io.EOFException;
 import java.io.IOException;
 import java.io.InputStream;
 import java.io.OutputStream;
 import java.net.HttpURLConnection;
-import java.net.URL;
+import java.net.URI;
 import java.nio.charset.StandardCharsets;
-import java.util.HashMap;
+import java.util.Collection;
+import java.util.LinkedHashMap;
+import java.util.LinkedHashSet;
 import java.util.Map;
+import java.util.Set;
+import java.util.stream.Collectors;
+import java.util.stream.Stream;
+import models.RemoteRefs;
 
-/**
- * HTTP utilities for communicating with a remote git server using the Smart HTTP protocol.
- *
- * <p>Supports ref discovery via {@code GET /info/refs?service=git-upload-pack} and
- * packfile retrieval via {@code POST /git-upload-pack}.
- */
+/** A client for the parts of Git's smart HTTP protocol (version 0) that a clone needs. */
 public class NetworkUtils {
+  private static final String USER_AGENT = "git/2.0 (git-java)";
+  private static final String SYMREF_HEAD = "symref=HEAD:";
+  private static final int CONNECT_TIMEOUT_MS = 30_000;
 
   private NetworkUtils() {}
 
   /**
-   * Discovers all refs advertised by a remote repository.
+   * Fetches the list of refs from a remote repository.
    *
-   * <p>Sends a {@code GET} request to the given URL (which must already include the
-   * {@code ?service=git-upload-pack} query parameter) and parses the pkt-line response
-   * to build a map from ref name to SHA-1.
-   *
-   * @param url the info/refs URL of the remote repository
-   * @return a map from ref name (e.g., {@code refs/heads/main}) to its 40-character hex SHA-1
-   * @throws IOException if the HTTP request fails or the response cannot be read
+   * @param repoUrl the repository URL
+   * @return the advertised refs and capabilities
+   * @throws IOException if the request fails or the reply is malformed
    */
-  public static Map<String, String> discoverRefs(String url) throws IOException {
-    Map<String, String> refs = new HashMap<>();
+  public static RemoteRefs discoverRefs(String repoUrl) throws IOException {
+    HttpURLConnection conn = open(repoUrl + "/info/refs?service=git-upload-pack");
+    checkOk(conn);
 
-    HttpURLConnection conn = (HttpURLConnection) new URL(url).openConnection();
-    conn.setRequestMethod("GET");
-    conn.setRequestProperty("User-Agent", "git/");
-
+    Map<String, String> refs = new LinkedHashMap<>();
+    Set<String> capabilities = new LinkedHashSet<>();
     try (InputStream in = conn.getInputStream()) {
-      byte[] data = in.readAllBytes();
-      String response = new String(data, StandardCharsets.UTF_8);
+      byte[] first = readPktLine(in);
+      if (first == null || !text(first).startsWith("# service=git-upload-pack")) {
+        throw new IOException("Not a smart HTTP Git server: " + repoUrl);
+      }
+      readPktLine(in); // flush packet that ends the service header
 
-      String[] lines = response.split("\n");
-      for (String line : lines) {
-        if (line.length() < 4 || line.startsWith("# service=", 4) || line.substring(4).trim().isEmpty()) {
-          continue;
+      byte[] packet;
+      while ((packet = readPktLine(in)) != null) {
+        // "<hash> <ref>", and on the first line "\0<capabilities>"
+        String[] halves = text(packet).split("\0", 2);
+        if (halves.length == 2) {
+          capabilities.addAll(Set.of(halves[1].trim().split(" +")));
         }
-
-        String content = line.substring(4);
-
-        String[] parts = content.split("\0")[0].trim().split("\\s+");
-        if (parts.length >= 2) {
-          String sha = parts[0];
-          String ref = parts[1];
-          refs.put(ref, sha);
+        String[] parts = halves[0].trim().split(" ", 2);
+        if (parts.length != 2) {
+          throw new IOException("Malformed ref advertisement: " + halves[0]);
+        }
+        // "<tag>^{}" lines give the commit a tag points to; they are not refs.
+        if (!parts[1].endsWith("^{}")) {
+          refs.put(parts[1], parts[0]);
         }
       }
     }
-
-    return refs;
+    String headRef = capabilities.stream()
+        .filter(c -> c.startsWith(SYMREF_HEAD))
+        .map(c -> c.substring(SYMREF_HEAD.length()))
+        .findFirst().orElse(null);
+    return new RemoteRefs(refs, headRef, capabilities);
   }
-  
+
   /**
-   * Downloads a packfile for a single object from a remote repository.
+   * Downloads a packfile with the given objects and everything reachable from them.
    *
-   * <p>Sends a {@code POST} request to the git-upload-pack endpoint, requesting the
-   * given SHA-1 with a minimal {@code want/flush/done} negotiation. Parses any
-   * sideband-64k framing from the response before returning the raw packfile bytes.
-   *
-   * @param url     the {@code /git-upload-pack} endpoint URL of the remote repository
-   * @param wantSha the 40-character hex SHA-1 of the object to fetch
-   * @return the raw bytes of the received packfile
-   * @throws IOException if the HTTP request fails, the server returns a non-200 status,
-   *                     or no packfile data can be located in the response
+   * @param repoUrl      the repository URL
+   * @param wants        hashes of the objects to fetch; must not be empty
+   * @param capabilities the capabilities the server advertised
+   * @return the packfile
+   * @throws IOException if the request fails or the server reports an error
    */
-  public static byte[] fetchPackfile(String url, String wantSha) throws IOException {
-    HttpURLConnection conn = (HttpURLConnection) new URL(url).openConnection();
+  public static byte[] fetchPackfile(
+      String repoUrl, Collection<String> wants, Set<String> capabilities) throws IOException {
+    String requested = Stream.of("side-band-64k", "ofs-delta")
+        .filter(capabilities::contains)
+        .collect(Collectors.joining(" "));
+
+    ByteArrayOutputStream request = new ByteArrayOutputStream();
+    String suffix = " " + requested;
+    for (String want : new LinkedHashSet<>(wants)) {
+      writePktLine(request, "want " + want + suffix + "\n");
+      suffix = ""; // capabilities go on the first line only
+    }
+    writePktLine(request, null);
+    writePktLine(request, "done\n");
+
+    HttpURLConnection conn = open(repoUrl + "/git-upload-pack");
     conn.setRequestMethod("POST");
     conn.setDoOutput(true);
     conn.setRequestProperty("Content-Type", "application/x-git-upload-pack-request");
-    conn.setRequestProperty("User-Agent", "git/");
-
-    ByteArrayOutputStream requestBody = new ByteArrayOutputStream();
-
-    String wantLine = "want " + wantSha + "\n";
-    writePktLine(requestBody, wantLine);
-    writePktLine(requestBody, null);
-
-    writePktLine(requestBody, "done\n");
-
     try (OutputStream out = conn.getOutputStream()) {
-      out.write(requestBody.toByteArray());
+      request.writeTo(out);
     }
+    checkOk(conn);
 
-    int responseCode = conn.getResponseCode();
-    if (responseCode != 200) {
-      throw new IOException("HTTP error: " + responseCode + " " + conn.getResponseMessage());
-    }
-
-    InputStream responseStream;
-    try {
-      responseStream = conn.getInputStream();
-    } catch (IOException e) {
-      responseStream = conn.getErrorStream();
-      if (responseStream == null) throw e;
-    }
-
-    try (InputStream in = responseStream) {
-      ByteArrayOutputStream packData = new ByteArrayOutputStream();
-      byte[] buffer = new byte[8192];
-      int read;
-
-      while ((read = in.read(buffer)) != -1) {
-        packData.write(buffer, 0, read);
+    try (InputStream in = conn.getInputStream()) {
+      byte[] reply = readPktLine(in);
+      if (reply == null || !text(reply).startsWith("NAK")) {
+        throw new IOException("Remote error: " + (reply == null ? "empty reply" : text(reply).trim()));
       }
-
-      byte[] data = packData.toByteArray();
-      return parseSideBandData(data);
-    }
-  }
-  
-  /**
-   * Writes a single pkt-line record to an output stream.
-   *
-   * <p>If {@code line} is {@code null}, the flush-pkt ({@code 0000}) is written.
-   * Otherwise the 4-character hex length prefix is prepended and the line is written.
-   *
-   * @param out  the output stream to write to
-   * @param line the line to write, or {@code null} to write a flush-pkt
-   * @throws IOException if the write fails
-   */
-  public static void writePktLine(OutputStream out, String line) throws IOException {
-    if (line == null) {
-      out.write("0000".getBytes(StandardCharsets.UTF_8));
-    } else {
-      int length = line.length() + 4;
-      String lengthHex = String.format("%04x", length);
-      out.write(lengthHex.getBytes(StandardCharsets.UTF_8));
-      out.write(line.getBytes(StandardCharsets.UTF_8));
-    }
-  }
-  
-  /**
-   * Strips sideband framing from a git-upload-pack response and returns the packfile bytes.
-   *
-   * <p>First attempts to parse the response as sideband-64k encoded data; if that yields
-   * no data, falls back to scanning for a raw {@code PACK} header.
-   *
-   * @param data the raw response bytes from the server
-   * @return the raw packfile bytes
-   * @throws IOException if no packfile data can be found
-   */
-  private static byte[] parseSideBandData(byte[] data) throws IOException {
-    byte[] result = extractPackfileFromSideband(data);
-    if (result.length > 0) {
-      return result;
-    }
-    return findRawPackData(data);
-  }
-
-  /**
-   * Attempts to parse a 4-character hex string as a pkt-line length.
-   *
-   * @param lengthHex the 4-character hex string
-   * @return the parsed non-negative integer, or {@code -1} if the string is not valid hex
-   */
-  private static int tryParsePktLength(String lengthHex) {
-    try {
-      return Integer.parseInt(lengthHex, 16);
-    } catch (NumberFormatException e) {
-      return -1;
+      return requested.contains("side-band-64k") ? readSideBand(in) : in.readAllBytes();
     }
   }
 
-  /**
-   * Extracts packfile bytes from a sideband-64k encoded response.
-   *
-   * <p>Iterates over pkt-line frames; frames whose first byte is {@code 0x01} (data
-   * channel) are appended to the output, stripping the channel byte.
-   *
-   * @param data the raw sideband-encoded response bytes
-   * @return the concatenated packfile bytes, or an empty array if no data frames were found
-   */
-  private static byte[] extractPackfileFromSideband(byte[] data) {
-    ByteArrayOutputStream packfile = new ByteArrayOutputStream();
-    int pos = 0;
-    while (pos + 4 <= data.length) {
-      String lengthHex = new String(data, pos, 4, StandardCharsets.UTF_8);
-      int length = tryParsePktLength(lengthHex);
-      if (length < 0 || (length >= 4 && pos + length > data.length)) break;
-      if (length < 4) {
-        pos += 4;
-      } else {
-        byte[] content = java.util.Arrays.copyOfRange(data, pos + 4, pos + length);
-        if (content.length > 0 && (content[0] & 0xFF) == 1) {
-          packfile.write(content, 1, content.length - 1);
+  /** Extracts the packfile from a side-band stream, which interleaves it with messages. */
+  private static byte[] readSideBand(InputStream in) throws IOException {
+    ByteArrayOutputStream pack = new ByteArrayOutputStream();
+    byte[] packet;
+    while ((packet = readPktLine(in)) != null) {
+      if (packet.length == 0) {
+        continue;
+      }
+      switch (packet[0]) {
+        case 1 -> pack.write(packet, 1, packet.length - 1);
+        case 2 -> {
+          // Progress messages, which are not shown.
         }
-        pos += length;
+        case 3 -> throw new IOException("Remote error: " + text(packet).substring(1).trim());
+        default -> throw new IOException("Unknown side-band channel: " + packet[0]);
       }
     }
-    return packfile.toByteArray();
+    return pack.toByteArray();
   }
 
-  /**
-   * Scans raw bytes for a {@code PACK} magic header and returns the packfile starting there.
-   *
-   * @param data the raw bytes to scan
-   * @return the packfile bytes beginning at the {@code PACK} signature
-   * @throws IOException if no {@code PACK} signature is found in {@code data}
-   */
-  private static byte[] findRawPackData(byte[] data) throws IOException {
-    for (int i = 0; i < data.length - 3; i++) {
-      if (data[i] == 'P' && data[i+1] == 'A' &&
-          data[i+2] == 'C' && data[i+3] == 'K') {
-        return java.util.Arrays.copyOfRange(data, i, data.length);
-      }
+  private static HttpURLConnection open(String url) throws IOException {
+    HttpURLConnection conn = (HttpURLConnection) URI.create(url).toURL().openConnection();
+    conn.setRequestProperty("User-Agent", USER_AGENT);
+    conn.setConnectTimeout(CONNECT_TIMEOUT_MS);
+    return conn;
+  }
+
+  private static void checkOk(HttpURLConnection conn) throws IOException {
+    int status = conn.getResponseCode();
+    if (status != HttpURLConnection.HTTP_OK) {
+      throw new IOException("HTTP " + status + " from " + conn.getURL());
     }
-    String preview = new String(data, 0, Math.min(data.length, 100), StandardCharsets.UTF_8);
-    throw new IOException("No packfile data found in response (" + data.length +
-      " bytes). Preview: " + preview.replaceAll("[^\\x20-\\x7E]", "."));
+  }
+
+  /** Writes one pkt-line, or a flush packet if {@code line} is {@code null}. */
+  private static void writePktLine(ByteArrayOutputStream out, String line) {
+    if (line == null) {
+      out.writeBytes("0000".getBytes(StandardCharsets.UTF_8));
+      return;
+    }
+    byte[] payload = line.getBytes(StandardCharsets.UTF_8);
+    out.writeBytes("%04x".formatted(payload.length + 4).getBytes(StandardCharsets.UTF_8));
+    out.writeBytes(payload);
+  }
+
+  /** Reads one pkt-line payload, or returns {@code null} for a flush packet. */
+  private static byte[] readPktLine(InputStream in) throws IOException {
+    String prefix = text(in.readNBytes(4));
+    if (!prefix.matches("[0-9a-fA-F]{4}")) {
+      throw new IOException("Malformed pkt-line length: '" + prefix + "'");
+    }
+    int length = Integer.parseInt(prefix, 16);
+    if (length == 0) {
+      return null;
+    }
+    if (length < 4) {
+      throw new IOException("Unexpected special packet: " + prefix);
+    }
+    byte[] payload = in.readNBytes(length - 4);
+    if (payload.length != length - 4) {
+      throw new EOFException("Connection closed in the middle of a packet");
+    }
+    return payload;
+  }
+
+  private static String text(byte[] bytes) {
+    return new String(bytes, StandardCharsets.UTF_8);
   }
 }
